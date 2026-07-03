@@ -4,7 +4,6 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"os"
 	"sort"
@@ -44,13 +43,16 @@ type Importer struct {
 	classifier     *bayesian.Classifier
 }
 
-func (imp *Importer) Import() []*Transaction {
+// Import reads the statement at ImportFilename and returns the imported
+// transactions. It returns a non-nil error if the file cannot be opened, the
+// optional training ledger cannot be parsed, or the statement fails to parse —
+// callers must check it rather than treating an empty result as success.
+func (imp *Importer) Import() ([]*Transaction, error) {
 	fileReader, err := os.Open(imp.ImportFilename)
-	defer fileReader.Close()
 	if err != nil {
-		fmt.Println("CSV: ", err)
-		return nil
+		return nil, fmt.Errorf("opening statement %s: %w", imp.ImportFilename, err)
 	}
+	defer fileReader.Close()
 	imp.reader = fileReader
 
 	// If a ledger file path is provided, load it and train the classifier.
@@ -59,14 +61,12 @@ func (imp *Importer) Import() []*Transaction {
 		var parseError error
 		imp.trainingLedger, parseError = ParseLedgerFile(imp.TrainingLedgerFilePath)
 		if parseError != nil {
-			fmt.Printf("%s:%s\n", imp.TrainingLedgerFilePath, parseError.Error())
-			return nil
+			return nil, fmt.Errorf("parsing training ledger %s: %w", imp.TrainingLedgerFilePath, parseError)
 		}
 
 		matchingAccount, err := imp.findMatchingAccount(imp.AccountSubstring)
 		if err != nil {
-			fmt.Println(err)
-			return nil
+			return nil, fmt.Errorf("finding matching account %q: %w", imp.AccountSubstring, err)
 		}
 		imp.MatchingAccount = matchingAccount
 
@@ -78,18 +78,21 @@ func (imp *Importer) Import() []*Transaction {
 	lower := strings.ToLower(imp.ImportFilename)
 	switch {
 	case strings.HasSuffix(lower, ".xml"):
-		imp.importCamt()
+		err = imp.importCamt()
 	case strings.HasSuffix(lower, ".qfx") || strings.HasSuffix(lower, ".ofx"):
-		imp.importQFX()
+		err = imp.importQFX()
 	case strings.HasSuffix(lower, ".qif"):
-		imp.importQIF()
+		err = imp.importQIF()
 	case strings.HasSuffix(lower, ".iif"):
-		imp.importIIF()
+		err = imp.importIIF()
 	default:
-		imp.importCSV()
+		err = imp.importCSV()
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	return imp.ledger
+	return imp.ledger, nil
 }
 
 func (imp *Importer) recordTransaction(trans *Transaction) {
@@ -180,13 +183,15 @@ func (imp *Importer) findMatchingAccount(accountSubstring string) (string, error
 	return matchingAccount, nil
 }
 
-func (imp *Importer) importCSV() {
+func (imp *Importer) importCSV() error {
 	csvReader := csv.NewReader(imp.reader)
 	csvReader.Comma, _ = utf8.DecodeRuneInString(imp.FieldDelimiter)
 	csvRecords, cerr := csvReader.ReadAll()
 	if cerr != nil {
-		fmt.Println("CSV parse error:", cerr.Error())
-		return
+		return fmt.Errorf("parsing CSV: %w", cerr)
+	}
+	if len(csvRecords) == 0 {
+		return fmt.Errorf("CSV file is empty")
 	}
 
 	// Find columns from header
@@ -212,8 +217,7 @@ func (imp *Importer) importCSV() {
 	}
 
 	if dateColumn < 0 || payeeColumn < 0 || amountColumn < 0 {
-		fmt.Println("Unable to find columns required from header field names.")
-		return
+		return fmt.Errorf("unable to find required date/payee/amount columns from CSV header %v", csvRecords[0])
 	}
 
 	expenseAccount := Account{Name: "unknown:unknown", Balance: decimal.Zero}
@@ -256,6 +260,7 @@ func (imp *Importer) importCSV() {
 			imp.recordTransaction(trans)
 		}
 	}
+	return nil
 }
 
 func parseCamtDate(s string) (time.Time, error) {
@@ -265,11 +270,10 @@ func parseCamtDate(s string) (time.Time, error) {
 	return time.Parse("2006-01-02T15:04:05.999999-07:00", s)
 }
 
-func (imp *Importer) importCamt() {
+func (imp *Importer) importCamt() error {
 	stmt, err := camt.ParseCamt(imp.reader)
 	if err != nil {
-		fmt.Println("CAMT parse error:", err.Error())
-		return
+		return fmt.Errorf("parsing CAMT: %w", err)
 	}
 
 	// Sort entries chronologically so assertions reflect the real running balance.
@@ -395,13 +399,13 @@ func (imp *Importer) importCamt() {
 	for _, trans := range transactions {
 		imp.recordTransaction(trans)
 	}
+	return nil
 }
 
-func (imp *Importer) importQIF() {
+func (imp *Importer) importQIF() error {
 	entries, err := qif.ParseQIF(imp.reader)
 	if err != nil {
-		fmt.Println("QIF parse error:", err.Error())
-		return
+		return fmt.Errorf("parsing QIF: %w", err)
 	}
 
 	expenseAccount := Account{Name: "unknown:unknown", Balance: decimal.Zero}
@@ -451,21 +455,20 @@ func (imp *Importer) importQIF() {
 		}
 		imp.recordTransaction(trans)
 	}
+	return nil
 }
 
-func (imp *Importer) importIIF() {
+func (imp *Importer) importIIF() error {
 	f, err := iif.NewDecoder(imp.reader).Decode()
 	if err != nil {
-		log.Fatal(err)
-		return
+		return fmt.Errorf("decoding IIF: %w", err)
 	}
 
 	tx := []iif.Transaction{}
 	for _, b := range f.Blocks {
 		tr, err := iif.DeserializeTransactions(b)
 		if err != nil {
-			log.Fatal(err)
-			return
+			return fmt.Errorf("deserializing IIF transactions: %w", err)
 		}
 		tx = append(tx, tr...)
 	}
@@ -499,14 +502,13 @@ func (imp *Importer) importIIF() {
 		}
 		imp.recordTransaction(trans)
 	}
-
+	return nil
 }
 
-func (imp *Importer) importQFX() {
+func (imp *Importer) importQFX() error {
 	entries, err := qfx.ParseQFX(imp.reader)
 	if err != nil {
-		fmt.Println("QFX parse error:", err.Error())
-		return
+		return fmt.Errorf("parsing QFX: %w", err)
 	}
 
 	expenseAccount := Account{Name: "unknown:unknown", Balance: decimal.Zero}
@@ -555,6 +557,7 @@ func (imp *Importer) importQFX() {
 		}
 		imp.recordTransaction(trans)
 	}
+	return nil
 }
 
 func (imp *Importer) existingTransaction(transDate time.Time, payee string) bool {
