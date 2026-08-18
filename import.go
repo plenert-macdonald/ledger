@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/araddon/dateparse"
 	"github.com/howeyc/ledger/internal/import/camt"
 	"github.com/howeyc/ledger/internal/import/iif"
 	"github.com/howeyc/ledger/internal/import/qfx"
@@ -183,6 +184,33 @@ func (imp *Importer) findMatchingAccount(accountSubstring string) (string, error
 	return matchingAccount, nil
 }
 
+// parseCSVDate reads one statement date, honouring an explicit CsvDateFormat
+// and otherwise letting dateparse recognise the layout — the same library
+// ParseLedgerFile uses for transaction dates.
+//
+// dateparse reads an ambiguous separator (05/03/2026) month-first and errors
+// outright where month-first is impossible (31/03/2026), so it is consistent
+// down a column rather than reading one row each way. A statement it cannot
+// read is a failed import, not a transaction dated 0001-01-01; the caller sets
+// CsvDateFormat to say what it is.
+func (imp *Importer) parseCSVDate(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+
+	if imp.CsvDateFormat != "" {
+		t, err := time.Parse(imp.CsvDateFormat, s)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("parsing date %q with format %q: %w", s, imp.CsvDateFormat, err)
+		}
+		return t, nil
+	}
+
+	t, err := dateparse.ParseAny(s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parsing date %q: %w (set an explicit date format if this is, say, day-first)", s, err)
+	}
+	return t, nil
+}
+
 func (imp *Importer) importCSV() error {
 	csvReader := csv.NewReader(imp.reader)
 	csvReader.Comma, _ = utf8.DecodeRuneInString(imp.FieldDelimiter)
@@ -222,18 +250,24 @@ func (imp *Importer) importCSV() error {
 
 	expenseAccount := Account{Name: "unknown:unknown", Balance: decimal.Zero}
 	csvAccount := Account{Name: imp.MatchingAccount, Balance: decimal.Zero}
-	for _, record := range csvRecords[1:] {
+	for rowIndex, record := range csvRecords[1:] {
+		// Row numbers are 1-based and count the header, matching what a
+		// spreadsheet shows the user.
+		rowNumber := rowIndex + 2
+
 		inputPayeeWords := strings.Fields(record[payeeColumn])
-		csvDate, _ := time.Parse(imp.CsvDateFormat, record[dateColumn])
+		csvDate, derr := imp.parseCSVDate(record[dateColumn])
+		if derr != nil {
+			return fmt.Errorf("row %d: %w", rowNumber, derr)
+		}
 		if imp.AllowMatching || !imp.existingTransaction(csvDate, record[payeeColumn]) {
 			expenseAccount.Name = imp.predictAccount(inputPayeeWords)
 
-			// Parse error, set to zero
-			if dec, derr := decimal.NewFromString(record[amountColumn]); derr != nil {
-				expenseAccount.Balance = decimal.Zero
-			} else {
-				expenseAccount.Balance = dec
+			dec, aerr := decimal.NewFromString(record[amountColumn])
+			if aerr != nil {
+				return fmt.Errorf("row %d: parsing amount %q: %w", rowNumber, record[amountColumn], aerr)
 			}
+			expenseAccount.Balance = dec
 
 			// Negate amount if required
 			if imp.NegateAmount {
