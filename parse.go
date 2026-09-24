@@ -27,9 +27,41 @@ func ParseLedgerFile(filename string) (generalLedger []*Transaction, err error) 
 	return ParseLedger(filename, ifile)
 }
 
+// AccountDecl is an `account` directive together with the comment lines
+// indented beneath it.
+//
+// The comments are the account's metadata — hledger and this library treat a
+// directive's indented sub-lines as belonging to it — and they are returned
+// verbatim, leading `;` included, so a caller can give them whatever meaning it
+// likes without this package having to know one.
+type AccountDecl struct {
+	Name     string
+	Comments []string
+}
+
+// ParseAccountsFile returns the account declarations of a ledger file.
+func ParseAccountsFile(filename string) ([]AccountDecl, error) {
+	ifile, ierr := os.Open(filename)
+	if ierr != nil {
+		return nil, ierr
+	}
+	defer ifile.Close()
+	return ParseAccounts(filename, ifile)
+}
+
+// ParseAccounts returns the account declarations of a ledger, following
+// `include` directives the same way transaction parsing does.
+func ParseAccounts(name string, ledgerReader io.Reader) ([]AccountDecl, error) {
+	_, decls, err := parseBlocks(name, ledgerReader)
+	if err != nil {
+		return nil, err
+	}
+	return decls, nil
+}
+
 // ParseLedger parses a ledger file and returns a list of Transactions.
 func ParseLedger(name string, ledgerReader io.Reader) (generalLedger []*Transaction, err error) {
-	blocks, err := parseBlocks(name, ledgerReader)
+	blocks, _, err := parseBlocks(name, ledgerReader)
 	if err != nil {
 		return nil, err
 	}
@@ -92,18 +124,37 @@ type parser struct {
 	filename  string
 	lineCount int
 
+	// pending holds one line of lookahead. Directive blocks are terminated by
+	// the line that follows them, and that line still has to be parsed, so the
+	// reader that found it puts it back.
+	pending *string
+
 	comments []string
 }
 
 func (lp *parser) Scan() bool {
+	if lp.pending != nil {
+		return true
+	}
 	return lp.scanner.Scan()
 }
 
 func (lp *parser) Text() string {
-	var line string
-	line = lp.scanner.Text()
+	if lp.pending != nil {
+		line := *lp.pending
+		lp.pending = nil
+		lp.lineCount++
+		return line
+	}
+	line := lp.scanner.Text()
 	lp.lineCount++
 	return line
+}
+
+// unread puts a line back for the next Text to return.
+func (lp *parser) unread(line string) {
+	lp.pending = &line
+	lp.lineCount--
 }
 
 func (lp *parser) LineNumber() int {
@@ -114,13 +165,14 @@ func (lp *parser) Name() string {
 	return lp.filename
 }
 
-func parseBlocks(filename string, ledgerReader io.Reader) ([]block, error) {
+func parseBlocks(filename string, ledgerReader io.Reader) ([]block, []AccountDecl, error) {
 	lp := parser{
 		scanner:  bufio.NewScanner(ledgerReader),
 		filename: filename,
 	}
 
 	blocks := []block{}
+	decls := []AccountDecl{}
 	comments := []string{}
 	for lp.Scan() {
 		// remove heading and tailing space from the line
@@ -144,7 +196,7 @@ func parseBlocks(filename string, ledgerReader io.Reader) ([]block, error) {
 
 		before, after, split := strings.Cut(trimmedLine, " ")
 		if !split {
-			return nil, fmt.Errorf(
+			return nil, nil, fmt.Errorf(
 				"%s:%d: unable to parse transaction: %w",
 				lp.Name(),
 				lp.LineNumber(),
@@ -153,27 +205,29 @@ func parseBlocks(filename string, ledgerReader io.Reader) ([]block, error) {
 		}
 		switch before {
 		case "account":
-			lp.skipAccount()
+			decls = append(decls, lp.parseAccount(after))
+			comments = []string{}
 		case "include":
 			paths, _ := filepath.Glob(filepath.Join(filepath.Dir(lp.Name()), after))
 			if len(paths) < 1 {
-				return nil, fmt.Errorf(
+				return nil, nil, fmt.Errorf(
 					"%s:%d: unable to include file(%s): %w", lp.Name(), lp.LineNumber(), after, errors.New("not found"))
 			}
 
-			b, err := lo.FlatMapErr(paths, func(path string, _ int) ([]block, error) {
+			for _, path := range paths {
 				f, _ := os.Open(path)
-				defer f.Close()
-				return parseBlocks(path, f)
-			})
-			if err != nil {
-				return nil, err
+				b, d, err := parseBlocks(path, f)
+				f.Close()
+				if err != nil {
+					return nil, nil, err
+				}
+				blocks = append(blocks, b...)
+				decls = append(decls, d...)
 			}
-			blocks = append(blocks, b...)
 		default:
 			transDate, derr := dateparse.ParseAny(before)
 			if derr != nil {
-				return nil, fmt.Errorf("%s:%d: unable to parse transaction: %w", lp.Name(), lp.LineNumber(), derr)
+				return nil, nil, fmt.Errorf("%s:%d: unable to parse transaction: %w", lp.Name(), lp.LineNumber(), derr)
 			}
 
 			blocks = append(blocks, lp.parseBlock(transDate, after, currentComment, comments))
@@ -181,16 +235,33 @@ func parseBlocks(filename string, ledgerReader io.Reader) ([]block, error) {
 		}
 	}
 
-	return blocks, nil
+	return blocks, decls, nil
 }
 
-func (lp *parser) skipAccount() {
+// parseAccount reads the comment lines indented under an `account` directive.
+//
+// The block ends at the first line that is not indented, not at the first blank
+// line. Ending it on a blank line swallowed whatever came next, and a chart of
+// accounts is written as consecutive directives with no blank lines between
+// them — so every account after the first, and all of their metadata,
+// disappeared from the parse without any error being reported.
+func (lp *parser) parseAccount(name string) AccountDecl {
+	decl := AccountDecl{Name: strings.TrimSpace(name)}
 	for lp.Scan() {
-		// Read until blank line (ignore all sub-directives)
-		if len(lp.Text()) == 0 {
-			return
+		line := lp.Text()
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			return decl
+		}
+		if line == strings.TrimLeft(line, " \t") {
+			lp.unread(line)
+			return decl
+		}
+		if strings.HasPrefix(trimmed, ";") {
+			decl.Comments = append(decl.Comments, trimmed)
 		}
 	}
+	return decl
 }
 
 func (a *Account) parsePosting(trimmedLine string, comment string) (err error) {

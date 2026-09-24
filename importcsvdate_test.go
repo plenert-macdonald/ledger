@@ -84,12 +84,32 @@ func TestImportCSVDates(t *testing.T) {
 			wantDates: []string{"2026-03-05", "2026-04-06"},
 		},
 		{
-			// Where month-first is impossible the import fails rather than
-			// guessing; the day-first reading has to be asked for.
-			name: "day-first past the 12th fails rather than being guessed",
+			// A row where month-first is impossible settles the whole column
+			// day-first: the layout is derived from the column, not per row,
+			// so "31/03" cannot read as March while a later "04/06" reads as
+			// April. detectCSVDateLayout has the reasoning.
+			name: "a day-first row settles the column day-first",
 			csv: "Date,Description,Amount\n" +
-				"31/03/2026,Acme Corp,100.00\n",
-			wantErr: "row 2: parsing date",
+				"31/03/2026,Acme Corp,100.00\n" +
+				"04/06/2026,Globex,-25.50\n",
+			wantDates: []string{"2026-03-31", "2026-06-04"},
+		},
+		{
+			// With no row to settle it, an ambiguous column still reads
+			// month-first, which is what an explicit format overrides.
+			name: "a column that stays ambiguous reads month-first",
+			csv: "Date,Description,Amount\n" +
+				"03/04/2026,Acme Corp,100.00\n",
+			wantDates: []string{"2026-03-04"},
+		},
+		{
+			// Two rows that contradict each other cannot both be right, so
+			// the import fails instead of importing one of them misdated.
+			name: "a column no single layout reads is rejected",
+			csv: "Date,Description,Amount\n" +
+				"31/03/2026,Acme Corp,100.00\n" +
+				"04/13/2026,Globex,-25.50\n",
+			wantErr: "no single date layout reads the whole column",
 		},
 		{
 			name: "...and an explicit format reads it",
@@ -99,12 +119,15 @@ func TestImportCSVDates(t *testing.T) {
 			wantDates:  []string{"2026-03-31"},
 		},
 		{
-			// Dotted day-first is the same story — and such statements reach
-			// this pipeline as CAMT anyway, whose dates are ISO 8601 by spec.
+			// Dotted day-first is beyond what dateparse reads either way, so
+			// it is still a failed import — reported against the offending
+			// value, since the layout is detected for the column as a whole.
+			// Such statements reach this pipeline as CAMT anyway, whose dates
+			// are ISO 8601 by spec.
 			name: "dotted day-first fails without a format",
 			csv: "Date,Description,Amount\n" +
 				"31.03.2026,Acme Corp,100.00\n",
-			wantErr: "row 2: parsing date",
+			wantErr: `unrecognised date "31.03.2026"`,
 		},
 		{
 			name: "surrounding whitespace is tolerated",

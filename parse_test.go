@@ -1104,3 +1104,94 @@ func TestAccount_parsePosting(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAccounts(t *testing.T) {
+	cases := []struct {
+		name  string
+		data  string
+		want  []AccountDecl
+		txs   int
+		isErr bool
+	}{
+		{
+			name: "a directive with no metadata",
+			data: "account assets:bank\n",
+			want: []AccountDecl{{Name: "assets:bank"}},
+		},
+		{
+			name: "indented comments belong to the directive above them",
+			data: "account revenue:sales:eu\n    ; pvn:role=sales-reverse-charge\n    ; 1120s:line=1a\n",
+			want: []AccountDecl{{
+				Name:     "revenue:sales:eu",
+				Comments: []string{"; pvn:role=sales-reverse-charge", "; 1120s:line=1a"},
+			}},
+		},
+		{
+			name: "consecutive directives are all kept, with their own metadata",
+			data: "account assets:bank\n    ; kind=asset\naccount revenue:sales\n    ; 1120s:line=1a\naccount expenses:rent\n",
+			want: []AccountDecl{
+				{Name: "assets:bank", Comments: []string{"; kind=asset"}},
+				{Name: "revenue:sales", Comments: []string{"; 1120s:line=1a"}},
+				{Name: "expenses:rent"},
+			},
+		},
+		{
+			name: "a blank line ends a directive",
+			data: "account assets:bank\n    ; kind=asset\n\naccount revenue:sales\n",
+			want: []AccountDecl{
+				{Name: "assets:bank", Comments: []string{"; kind=asset"}},
+				{Name: "revenue:sales"},
+			},
+		},
+		{
+			name: "an account name may contain spaces",
+			data: "account assets:Wise CZK\n    ; currency=CZK\n",
+			want: []AccountDecl{{Name: "assets:Wise CZK", Comments: []string{"; currency=CZK"}}},
+		},
+		{
+			name: "a transaction after a directive block still parses",
+			data: "account revenue:sales\n    ; 1120s:line=1a\n2025/06/01 customer\n    assets:bank    100\n    revenue:sales   -100\n",
+			want: []AccountDecl{{Name: "revenue:sales", Comments: []string{"; 1120s:line=1a"}}},
+			txs:  1,
+		},
+		{
+			name: "a ledger with no directives has no declarations",
+			data: "2025/06/01 customer\n    assets:bank    100\n    revenue:sales   -100\n",
+			want: []AccountDecl{},
+			txs:  1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseAccounts(tc.name, strings.NewReader(tc.data))
+			if (err != nil) != tc.isErr {
+				t.Fatalf("ParseAccounts() error = %v, wantErr %v", err, tc.isErr)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %d declarations, want %d: %+v", len(got), len(tc.want), got)
+			}
+			for i, w := range tc.want {
+				if got[i].Name != w.Name {
+					t.Errorf("declaration %d name = %q, want %q", i, got[i].Name, w.Name)
+				}
+				if len(got[i].Comments) != len(w.Comments) {
+					t.Fatalf("declaration %d has comments %q, want %q", i, got[i].Comments, w.Comments)
+				}
+				for j, c := range w.Comments {
+					if got[i].Comments[j] != c {
+						t.Errorf("declaration %d comment %d = %q, want %q", i, j, got[i].Comments[j], c)
+					}
+				}
+			}
+
+			txs, err := ParseLedger(tc.name, strings.NewReader(tc.data))
+			if err != nil {
+				t.Fatalf("ParseLedger() error = %v", err)
+			}
+			if len(txs) != tc.txs {
+				t.Errorf("got %d transactions, want %d", len(txs), tc.txs)
+			}
+		})
+	}
+}

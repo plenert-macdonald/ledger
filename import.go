@@ -48,6 +48,11 @@ type Importer struct {
 // transactions. It returns a non-nil error if the file cannot be opened, the
 // optional training ledger cannot be parsed, or the statement fails to parse —
 // callers must check it rather than treating an empty result as success.
+//
+// Every failure is reported rather than printed. An importer that logs a parse
+// error and hands back the rows it did manage produces a short ledger that
+// looks like a successful import, and the missing statement lines are only
+// noticed when a balance fails to reconcile months later.
 func (imp *Importer) Import() ([]*Transaction, error) {
 	fileReader, err := os.Open(imp.ImportFilename)
 	if err != nil {
@@ -184,42 +189,15 @@ func (imp *Importer) findMatchingAccount(accountSubstring string) (string, error
 	return matchingAccount, nil
 }
 
-// parseCSVDate reads one statement date, honouring an explicit CsvDateFormat
-// and otherwise letting dateparse recognise the layout — the same library
-// ParseLedgerFile uses for transaction dates.
-//
-// dateparse reads an ambiguous separator (05/03/2026) month-first and errors
-// outright where month-first is impossible (31/03/2026), so it is consistent
-// down a column rather than reading one row each way. A statement it cannot
-// read is a failed import, not a transaction dated 0001-01-01; the caller sets
-// CsvDateFormat to say what it is.
-func (imp *Importer) parseCSVDate(s string) (time.Time, error) {
-	s = strings.TrimSpace(s)
-
-	if imp.CsvDateFormat != "" {
-		t, err := time.Parse(imp.CsvDateFormat, s)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("parsing date %q with format %q: %w", s, imp.CsvDateFormat, err)
-		}
-		return t, nil
-	}
-
-	t, err := dateparse.ParseAny(s)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("parsing date %q: %w (set an explicit date format if this is, say, day-first)", s, err)
-	}
-	return t, nil
-}
-
 func (imp *Importer) importCSV() error {
 	csvReader := csv.NewReader(imp.reader)
 	csvReader.Comma, _ = utf8.DecodeRuneInString(imp.FieldDelimiter)
 	csvRecords, cerr := csvReader.ReadAll()
 	if cerr != nil {
-		return fmt.Errorf("parsing CSV: %w", cerr)
+		return fmt.Errorf("parsing %s: %w", imp.ImportFilename, cerr)
 	}
 	if len(csvRecords) == 0 {
-		return fmt.Errorf("CSV file is empty")
+		return fmt.Errorf("parsing %s: file is empty, expected a header row", imp.ImportFilename)
 	}
 
 	// Find columns from header
@@ -245,7 +223,20 @@ func (imp *Importer) importCSV() error {
 	}
 
 	if dateColumn < 0 || payeeColumn < 0 || amountColumn < 0 {
-		return fmt.Errorf("unable to find required date/payee/amount columns from CSV header %v", csvRecords[0])
+		return fmt.Errorf("%s: header %q has no date, payee/description and amount columns",
+			imp.ImportFilename, strings.Join(csvRecords[0], imp.FieldDelimiter))
+	}
+
+	dateLayout := imp.CsvDateFormat
+	if dateLayout == "" {
+		dates := make([]string, 0, len(csvRecords)-1)
+		for _, record := range csvRecords[1:] {
+			dates = append(dates, record[dateColumn])
+		}
+		var derr error
+		if dateLayout, derr = detectCSVDateLayout(dates); derr != nil {
+			return fmt.Errorf("%s: %w", imp.ImportFilename, derr)
+		}
 	}
 
 	expenseAccount := Account{Name: "unknown:unknown", Balance: decimal.Zero}
@@ -256,9 +247,10 @@ func (imp *Importer) importCSV() error {
 		rowNumber := rowIndex + 2
 
 		inputPayeeWords := strings.Fields(record[payeeColumn])
-		csvDate, derr := imp.parseCSVDate(record[dateColumn])
+		csvDate, derr := time.Parse(dateLayout, strings.TrimSpace(record[dateColumn]))
 		if derr != nil {
-			return fmt.Errorf("row %d: %w", rowNumber, derr)
+			return fmt.Errorf("row %d: parsing date %q with layout %q: %w",
+				rowNumber, record[dateColumn], dateLayout, derr)
 		}
 		if imp.AllowMatching || !imp.existingTransaction(csvDate, record[payeeColumn]) {
 			expenseAccount.Name = imp.predictAccount(inputPayeeWords)
@@ -297,6 +289,73 @@ func (imp *Importer) importCSV() error {
 	return nil
 }
 
+// detectCSVDateLayout derives the one Go reference layout that reads every
+// value in a statement's date column.
+//
+// Deriving a layout per row is what makes a misread statement so hard to spot:
+// dateparse reads "03/04/2026" as March on its own, so a day-first statement
+// imports with its unambiguous rows in one calendar and its ambiguous ones in
+// another, and every affected transaction lands in the wrong month while the
+// amounts and accounts all look right. Insisting that a single layout read the
+// whole column turns that into an error instead. A column that is ambiguous all
+// the way down keeps dateparse's month-first reading, which is what
+// CsvDateFormat exists to override.
+func detectCSVDateLayout(values []string) (string, error) {
+	candidates := []string{}
+	seen := map[string]bool{}
+	add := func(layout string) {
+		if !seen[layout] {
+			seen[layout] = true
+			candidates = append(candidates, layout)
+		}
+	}
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		// Both readings of every value become candidates, month-first first,
+		// so that a single "13/04" row is enough to settle the whole column
+		// day-first while a column that is ambiguous throughout keeps
+		// dateparse's default.
+		monthFirst, mErr := dateparse.ParseFormat(v)
+		dayFirst, dErr := dateparse.ParseFormat(v, dateparse.PreferMonthFirst(false))
+		if mErr != nil && dErr != nil {
+			return "", fmt.Errorf("unrecognised date %q: %w (pass an explicit date format to override)", v, mErr)
+		}
+		if mErr == nil {
+			add(monthFirst)
+		}
+		if dErr == nil {
+			add(dayFirst)
+		}
+	}
+	if len(candidates) == 0 {
+		return "", errors.New("date column is empty")
+	}
+
+	for _, layout := range candidates {
+		if readsAll(layout, values) {
+			return layout, nil
+		}
+	}
+	return "", fmt.Errorf("no single date layout reads the whole column (tried %s); pass an explicit date format to override",
+		strings.Join(candidates, ", "))
+}
+
+func readsAll(layout string, values []string) bool {
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if _, err := time.Parse(layout, v); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func parseCamtDate(s string) (time.Time, error) {
 	if t, err := time.Parse(time.RFC3339, s); err == nil {
 		return t, nil
@@ -307,7 +366,7 @@ func parseCamtDate(s string) (time.Time, error) {
 func (imp *Importer) importCamt() error {
 	stmt, err := camt.ParseCamt(imp.reader)
 	if err != nil {
-		return fmt.Errorf("parsing CAMT: %w", err)
+		return fmt.Errorf("parsing %s: %w", imp.ImportFilename, err)
 	}
 
 	// Sort entries chronologically so assertions reflect the real running balance.
@@ -346,12 +405,12 @@ func (imp *Importer) importCamt() error {
 	for _, entry := range entries {
 		dateTime, err := parseCamtDate(entry.BookgDt.DtTm)
 		if err != nil {
-			fmt.Println("CAMT parse error:", err.Error())
+			return fmt.Errorf("%s: unrecognised booking date %q: %w", imp.ImportFilename, entry.BookgDt.DtTm, err)
 		}
 
 		amount, err := decimal.NewFromString(entry.Amt.Value)
 		if err != nil {
-			fmt.Println("CAMT parse error:", err.Error())
+			return fmt.Errorf("%s: unrecognised amount %q: %w", imp.ImportFilename, entry.Amt.Value, err)
 		}
 
 		reference := entry.BkTxCd.Prtry.Cd
@@ -439,7 +498,7 @@ func (imp *Importer) importCamt() error {
 func (imp *Importer) importQIF() error {
 	entries, err := qif.ParseQIF(imp.reader)
 	if err != nil {
-		return fmt.Errorf("parsing QIF: %w", err)
+		return fmt.Errorf("parsing %s: %w", imp.ImportFilename, err)
 	}
 
 	expenseAccount := Account{Name: "unknown:unknown", Balance: decimal.Zero}
@@ -451,16 +510,14 @@ func (imp *Importer) importQIF() error {
 			// Try an alternate common QIF date format (dd/mm/yyyy)
 			dateTime, err = time.Parse("02/01/2006", entry.Date)
 			if err != nil {
-				fmt.Println("QIF date parse error:", err.Error())
-				continue
+				return fmt.Errorf("%s: unrecognised date %q: %w", imp.ImportFilename, entry.Date, err)
 			}
 		}
 
 		// Parse amount
 		amount, err := decimal.NewFromString(entry.Amount)
 		if err != nil {
-			fmt.Println("QIF amount parse error:", err.Error())
-			continue
+			return fmt.Errorf("%s: unrecognised amount %q: %w", imp.ImportFilename, entry.Amount, err)
 		}
 
 		payee := entry.Payee
@@ -495,14 +552,14 @@ func (imp *Importer) importQIF() error {
 func (imp *Importer) importIIF() error {
 	f, err := iif.NewDecoder(imp.reader).Decode()
 	if err != nil {
-		return fmt.Errorf("decoding IIF: %w", err)
+		return fmt.Errorf("parsing %s: %w", imp.ImportFilename, err)
 	}
 
 	tx := []iif.Transaction{}
 	for _, b := range f.Blocks {
 		tr, err := iif.DeserializeTransactions(b)
 		if err != nil {
-			return fmt.Errorf("deserializing IIF transactions: %w", err)
+			return fmt.Errorf("parsing %s: %w", imp.ImportFilename, err)
 		}
 		tx = append(tx, tr...)
 	}
@@ -542,7 +599,7 @@ func (imp *Importer) importIIF() error {
 func (imp *Importer) importQFX() error {
 	entries, err := qfx.ParseQFX(imp.reader)
 	if err != nil {
-		return fmt.Errorf("parsing QFX: %w", err)
+		return fmt.Errorf("parsing %s: %w", imp.ImportFilename, err)
 	}
 
 	expenseAccount := Account{Name: "unknown:unknown", Balance: decimal.Zero}
@@ -556,15 +613,13 @@ func (imp *Importer) importQFX() error {
 		}
 		dateTime, err := time.Parse("20060102", dateStr)
 		if err != nil {
-			fmt.Println("QFX date parse error:", err.Error())
-			continue
+			return fmt.Errorf("%s: unrecognised posted date %q: %w", imp.ImportFilename, entry.DtPosted, err)
 		}
 
 		// Parse amount
 		amount, err := decimal.NewFromString(entry.TrnAmt)
 		if err != nil {
-			fmt.Println("QFX amount parse error:", err.Error())
-			continue
+			return fmt.Errorf("%s: unrecognised amount %q: %w", imp.ImportFilename, entry.TrnAmt, err)
 		}
 
 		payee := entry.Memo
