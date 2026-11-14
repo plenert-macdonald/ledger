@@ -356,13 +356,6 @@ func readsAll(layout string, values []string) bool {
 	return true
 }
 
-func parseCamtDate(s string) (time.Time, error) {
-	if t, err := time.Parse(time.RFC3339, s); err == nil {
-		return t, nil
-	}
-	return time.Parse("2006-01-02T15:04:05.999999-07:00", s)
-}
-
 func (imp *Importer) importCamt() error {
 	stmt, err := camt.ParseCamt(imp.reader)
 	if err != nil {
@@ -373,8 +366,8 @@ func (imp *Importer) importCamt() error {
 	entries := make([]camt.Ntry, len(stmt.Ntry))
 	copy(entries, stmt.Ntry)
 	sort.SliceStable(entries, func(i, j int) bool {
-		ti, erri := parseCamtDate(entries[i].BookgDt.DtTm)
-		tj, errj := parseCamtDate(entries[j].BookgDt.DtTm)
+		ti, erri := camt.ParseDateTime(entries[i].BookgDt.DtTm)
+		tj, errj := camt.ParseDateTime(entries[j].BookgDt.DtTm)
 		if erri != nil || errj != nil {
 			return false
 		}
@@ -403,7 +396,7 @@ func (imp *Importer) importCamt() error {
 	camtAccount := Account{Name: imp.MatchingAccount, Balance: decimal.Zero}
 	var transactions []*Transaction
 	for _, entry := range entries {
-		dateTime, err := parseCamtDate(entry.BookgDt.DtTm)
+		dateTime, err := camt.ParseDateTime(entry.BookgDt.DtTm)
 		if err != nil {
 			return fmt.Errorf("%s: unrecognised booking date %q: %w", imp.ImportFilename, entry.BookgDt.DtTm, err)
 		}

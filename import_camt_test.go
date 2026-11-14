@@ -293,3 +293,80 @@ func decimalPtr(s string) *decimal.Decimal {
 	}
 	return &d
 }
+
+// Entries whose booking dates carry a Java ZonedDateTime zone-name suffix, in
+// reverse-chronological order and spanning the DST change that moves Riga from
+// +03:00 to +02:00 — so a parser that ignored the suffix (or the offset) would
+// show up as a misordered import, not just a parse failure.
+const camtZonedDates = `<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.10">
+    <BkToCstmrStmt>
+        <Stmt>
+            <Acct><Ccy>EUR</Ccy></Acct>
+            <Bal>
+                <Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp>
+                <Amt Ccy="EUR">95.00</Amt>
+                <CdtDbtInd>CRDT</CdtDbtInd>
+            </Bal>
+            <Bal>
+                <Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp>
+                <Amt Ccy="EUR">100.00</Amt>
+                <CdtDbtInd>CRDT</CdtDbtInd>
+            </Bal>
+            <Ntry>
+                <Amt Ccy="EUR">5.00</Amt>
+                <CdtDbtInd>CRDT</CdtDbtInd>
+                <BookgDt><DtTm>2026-10-29T09:45:01.311088+02:00[Europe/Riga]</DtTm></BookgDt>
+                <BkTxCd><Prtry><Cd>TRANSFER-2</Cd></Prtry></BkTxCd>
+                <AddtlNtryInf>Payment received</AddtlNtryInf>
+            </Ntry>
+            <Ntry>
+                <Amt Ccy="EUR">10.00</Amt>
+                <CdtDbtInd>DBIT</CdtDbtInd>
+                <BookgDt><DtTm>2026-10-06T20:27:10.07917+03:00[Europe/Riga]</DtTm></BookgDt>
+                <BkTxCd><Prtry><Cd>CARD-1</Cd></Prtry></BkTxCd>
+                <AddtlNtryInf>Card transaction</AddtlNtryInf>
+            </Ntry>
+        </Stmt>
+    </BkToCstmrStmt>
+</Document>`
+
+func TestImportCamtZonedBookingDates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "statement.xml")
+	if err := os.WriteFile(path, []byte(camtZonedDates), 0644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer f.Close()
+
+	imp := &Importer{
+		ImportFilename:  path,
+		MatchingAccount: "assets:wise",
+		DecScale:        decimal.NewFromInt(1),
+		reader:          f,
+	}
+	if err := imp.importCamt(); err != nil {
+		t.Fatalf("importCamt() error = %v", err)
+	}
+
+	if len(imp.ledger) != 2 {
+		t.Fatalf("len(imp.ledger) = %d, want 2", len(imp.ledger))
+	}
+
+	// Sorted chronologically, with the local calendar date the offset implies.
+	wantDates := []string{"2026-10-06", "2026-10-29"}
+	// OPBD 100 − 10 = 90, then + 5 = 95 = CLBD.
+	wantAsserts := []string{"90", "95"}
+	for i, want := range wantDates {
+		if got := imp.ledger[i].Date.Format("2006-01-02"); got != want {
+			t.Errorf("ledger[%d].Date = %s, want %s", i, got, want)
+		}
+		got := imp.ledger[i].AccountChanges[0].BalanceAssert
+		if got == nil || !got.Equal(decimal.RequireFromString(wantAsserts[i])) {
+			t.Errorf("ledger[%d].BalanceAssert = %v, want %s", i, got, wantAsserts[i])
+		}
+	}
+}

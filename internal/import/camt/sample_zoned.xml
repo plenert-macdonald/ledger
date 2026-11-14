@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.10">
+    <BkToCstmrStmt>
+        <GrpHdr>
+            <MsgId>2222222-000000</MsgId>
+            <CreDtTm>2026-10-30T09:00:00.000000+02:00[Europe/Riga]</CreDtTm>
+        </GrpHdr>
+        <Stmt>
+            <Id>2222222-000000-99999999</Id>
+            <CreDtTm>2026-10-30T09:00:00.000000+02:00[Europe/Riga]</CreDtTm>
+            <Acct>
+                <Id>
+                    <IBAN>LV00000000000</IBAN>
+                </Id>
+                <Ccy>EUR</Ccy>
+                <Ownr>
+                    <Nm>Sample</Nm>
+                </Ownr>
+            </Acct>
+            <Ntry>
+                <Amt Ccy="EUR">3.90</Amt>
+                <CdtDbtInd>DBIT</CdtDbtInd>
+                <Sts>
+                    <Cd>BOOK</Cd>
+                </Sts>
+                <BookgDt>
+                    <DtTm>2026-10-29T09:45:01.311088+02:00[Europe/Riga]</DtTm>
+                </BookgDt>
+                <BkTxCd>
+                    <Prtry>
+                        <Cd>CARD-675</Cd>
+                    </Prtry>
+                </BkTxCd>
+                <AddtlNtryInf>Card transaction of EUR issued</AddtlNtryInf>
+            </Ntry>
+            <Ntry>
+                <NtryRef>00001/2026</NtryRef>
+                <Amt Ccy="EUR">35.00</Amt>
+                <CdtDbtInd>DBIT</CdtDbtInd>
+                <Sts>
+                    <Cd>BOOK</Cd>
+                </Sts>
+                <BookgDt>
+                    <DtTm>2026-10-06T20:27:10.07917+03:00[Europe/Riga]</DtTm>
+                </BookgDt>
+                <BkTxCd>
+                    <Prtry>
+                        <Cd>TRANSFER-0000</Cd>
+                    </Prtry>
+                </BkTxCd>
+                    <NtryDtls>
+                        <TxDtls>
+                            <RltdPties>
+                                    <Cdtr>
+                                        <Pty>
+                                            <Nm>LLC Company</Nm>
+                                        </Pty>
+                                    </Cdtr>
+                            </RltdPties>
+                        </TxDtls>
+                    </NtryDtls>
+                <AddtlNtryInf>Sent money to LLC Company</AddtlNtryInf>
+            </Ntry>
+        </Stmt>
+    </BkToCstmrStmt>
+</Document>

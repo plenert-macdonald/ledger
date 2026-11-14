@@ -4,6 +4,8 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"strings"
+	"time"
 
 	"github.com/shopspring/decimal"
 )
@@ -209,4 +211,32 @@ func ParseCamt(reader io.Reader) (Stmt, error) {
 	}
 
 	return doc.BkToCstmrStmt.Stmt, nil
+}
+
+// dtTmLayouts are the date-time layouts seen in CAMT exports.
+var dtTmLayouts = []string{
+	time.RFC3339,
+	"2006-01-02T15:04:05.999999-07:00",
+}
+
+// ParseDateTime parses a CAMT date-time such as a BookgDt/DtTm value.
+//
+// Some banks export a Java ZonedDateTime, which appends the IANA zone name in
+// brackets (2026-10-29T09:45:01.311088+02:00[Europe/Riga]). The numeric offset
+// in front of it already fixes the instant, so the suffix is dropped before
+// parsing.
+func ParseDateTime(s string) (time.Time, error) {
+	trimmed := strings.TrimSpace(s)
+	if open := strings.IndexByte(trimmed, '['); open >= 0 && strings.HasSuffix(trimmed, "]") {
+		trimmed = trimmed[:open]
+	}
+
+	var err error
+	for _, layout := range dtTmLayouts {
+		var t time.Time
+		if t, err = time.Parse(layout, trimmed); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, err
 }
