@@ -422,7 +422,7 @@ func (imp *Importer) importCamt() error {
 		expenseAccount.Balance = expenseAccount.Balance.Mul(imp.DecScale)
 		camtAccount.Balance = expenseAccount.Balance.Neg()
 
-		trans := &Transaction{Date: dateTime, Payee: payee}
+		trans := &Transaction{Date: dateTime, Payee: payee, Reference: reference}
 		trans.AccountChanges = []Account{camtAccount, expenseAccount}
 		if imp.OverrideCurrency != "" {
 			for i := range trans.AccountChanges {
@@ -627,7 +627,7 @@ func (imp *Importer) importQFX() error {
 		// Account side is the opposite of expense
 		qfxAccount.Balance = expenseAccount.Balance.Neg()
 
-		trans := &Transaction{Date: dateTime, Payee: payee}
+		trans := &Transaction{Date: dateTime, Payee: payee, Reference: entry.FitID}
 		trans.AccountChanges = []Account{qfxAccount, expenseAccount}
 		if imp.OverrideCurrency != "" {
 			for i := range trans.AccountChanges {

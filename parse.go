@@ -230,7 +230,8 @@ func parseBlocks(filename string, ledgerReader io.Reader) ([]block, []AccountDec
 				return nil, nil, fmt.Errorf("%s:%d: unable to parse transaction: %w", lp.Name(), lp.LineNumber(), derr)
 			}
 
-			blocks = append(blocks, lp.parseBlock(transDate, after, currentComment, comments))
+			status, payee := cutStatus(after)
+			blocks = append(blocks, lp.parseBlock(transDate, payee, currentComment, status, comments))
 			comments = []string{}
 		}
 	}
@@ -264,8 +265,31 @@ func (lp *parser) parseAccount(name string) AccountDecl {
 	return decl
 }
 
+// cutStatus splits a leading `*` or `!` status mark off a payee line or a
+// posting line.
+//
+// The mark must be followed by whitespace or end the string: a payee such as
+// "*Starred Payee" is a payee, not a cleared transaction with the payee
+// "Starred Payee".
+func cutStatus(s string) (Status, string) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return StatusUnmarked, trimmed
+	}
+	status := Status(trimmed[0])
+	if status != StatusCleared && status != StatusPending {
+		return StatusUnmarked, trimmed
+	}
+	rest := trimmed[1:]
+	if rest != "" && !strings.ContainsRune(" \t", rune(rest[0])) {
+		return StatusUnmarked, trimmed
+	}
+	return status, strings.TrimSpace(rest)
+}
+
 func (a *Account) parsePosting(trimmedLine string, comment string) (err error) {
 	trimmedLine = strings.TrimSpace(trimmedLine)
+	a.Status, trimmedLine = cutStatus(trimmedLine)
 
 	// Named regex groups:
 	//   name      account name
@@ -305,30 +329,21 @@ func (a *Account) parsePosting(trimmedLine string, comment string) (err error) {
 	a.Comment = comment
 
 	if amount := group("amount"); amount != "" {
-		program, err := expr.Compile(amount)
-		if err != nil {
-			return err
+		// A plain number is read as a decimal directly. Routing it through
+		// expr makes it a float64 first, which silently rewrites any amount
+		// needing more than float64 precision: 123456789012345678.91 came back
+		// as 123456789012345680, so the journal stopped saying what the
+		// statement said. Only a parenthesised expression needs evaluating,
+		// and that is a convenience for small arithmetic, not for money with
+		// eighteen significant digits.
+		balance, decErr := decimal.NewFromString(amount)
+		if decErr != nil {
+			var evalErr error
+			if balance, evalErr = evalAmountExpression(amount); evalErr != nil {
+				return evalErr
+			}
 		}
-		out, err := expr.Run(program, nil)
-		if err != nil {
-			return err
-		}
-
-		var f float64
-		switch v := out.(type) {
-		case int:
-			f = float64(v)
-		case int64:
-			f = float64(v)
-		case float32:
-			f = float64(v)
-		case float64:
-			f = v
-		default:
-			return fmt.Errorf("expression did not evaluate to a number: %T", out)
-		}
-
-		a.Balance = decimal.NewFromFloat(f)
+		a.Balance = balance
 	}
 
 	// @@ explicit converted (total price) amount. Stored as a positive
@@ -364,40 +379,94 @@ func (a *Account) parsePosting(trimmedLine string, comment string) (err error) {
 	return
 }
 
+// blockLine is one line of a transaction block with the line number it was
+// read from, so that each posting can report where it lives.
+type blockLine struct {
+	text string
+	num  int
+}
+
+// evalAmountExpression evaluates a parenthesised amount such as "(123 * 3)".
+func evalAmountExpression(amount string) (decimal.Decimal, error) {
+	program, err := expr.Compile(amount)
+	if err != nil {
+		return decimal.Zero, err
+	}
+	out, err := expr.Run(program, nil)
+	if err != nil {
+		return decimal.Zero, err
+	}
+
+	switch v := out.(type) {
+	case int:
+		return decimal.NewFromInt(int64(v)), nil
+	case int64:
+		return decimal.NewFromInt(v), nil
+	case float32:
+		return decimal.NewFromFloat32(v), nil
+	case float64:
+		return decimal.NewFromFloat(v), nil
+	default:
+		return decimal.Zero, fmt.Errorf("expression did not evaluate to a number: %T", out)
+	}
+}
+
 type block struct {
 	transDate    time.Time
 	payeeString  string
 	payeeComment string
+	status       Status
 	comments     []string
-	lines        []string
+	lines        []blockLine
 	filename     string
+	payeeLine    int
 	lineNum      int
 }
 
-func (lp *parser) parseBlock(transDate time.Time, payeeString, payeeComment string, comments []string) block {
-	lines := []string{}
+// parseBlock reads the lines belonging to one transaction.
+//
+// The block ends at the first line that is not indented, not merely at the
+// first blank line. Stopping only at a blank line swallowed the next entry's
+// date line as a zero-amount posting whenever a journal was written without
+// blank lines between its entries, which hledger accepts: the two entries
+// merged, the merged transaction still balanced, and no error was reported, so
+// the second entry simply disappeared from every report.
+func (lp *parser) parseBlock(transDate time.Time, payeeString, payeeComment string, status Status, comments []string) block {
+	payeeLine := lp.LineNumber()
+	lines := []blockLine{}
 	for lp.Scan() {
-		trimmedLine := lp.Text()
-		lines = append(lines, trimmedLine)
-		if len(trimmedLine) == 0 {
+		line := lp.Text()
+		if len(strings.TrimSpace(line)) == 0 {
+			lines = append(lines, blockLine{text: line, num: lp.LineNumber()})
 			break
 		}
+		if line == strings.TrimLeft(line, " \t") {
+			lp.unread(line)
+			break
+		}
+		lines = append(lines, blockLine{text: line, num: lp.LineNumber()})
 	}
 
 	return block{
 		transDate:    transDate,
 		payeeString:  payeeString,
 		payeeComment: payeeComment,
+		status:       status,
 		comments:     comments,
 		lines:        lines,
 		filename:     lp.Name(),
+		payeeLine:    payeeLine,
 		lineNum:      lp.LineNumber(),
 	}
 }
 
 func (b *block) parseTransaction() (trans *Transaction, err error) {
-	trans = &Transaction{}
-	for _, trimmedLine := range b.lines {
+	trans = &Transaction{
+		Status: b.status,
+		Pos:    Position{File: b.filename, BeginLine: b.payeeLine, EndLine: b.payeeLine},
+	}
+	for _, blockLine := range b.lines {
+		trimmedLine := blockLine.text
 		postingComment := ""
 		// handle comments
 		if commentIdx := strings.Index(trimmedLine, ";"); commentIdx >= 0 {
@@ -406,6 +475,7 @@ func (b *block) parseTransaction() (trans *Transaction, err error) {
 			trimmedLine = strings.TrimSpace(trimmedLine)
 			if len(trimmedLine) == 0 {
 				b.comments = append(b.comments, currentComment)
+				trans.Pos.EndLine = blockLine.num
 				continue
 			}
 			postingComment = currentComment
@@ -415,11 +485,14 @@ func (b *block) parseTransaction() (trans *Transaction, err error) {
 			break
 		}
 
-		posting := Account{}
+		posting := Account{
+			Pos: Position{File: b.filename, BeginLine: blockLine.num, EndLine: blockLine.num},
+		}
 		if err := posting.parsePosting(trimmedLine, postingComment); err != nil {
 			return nil, err
 		}
 		trans.AccountChanges = append(trans.AccountChanges, posting)
+		trans.Pos.EndLine = blockLine.num
 	}
 
 	trans.Payee = b.payeeString
