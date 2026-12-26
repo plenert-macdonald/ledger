@@ -129,7 +129,16 @@ func (e *Encoder) encodeTransaction(trans *Transaction) error {
 			outBalanceString += accChange.ConversionFactor.String()
 		}
 		if accChange.BalanceAssert != nil {
-			outBalanceString = outBalanceString + " = " + accChange.BalanceAssert.StringFixedBank(2)
+			// The assertion carries the posting's currency: it is checked
+			// against the running balance of one (account, currency) pair, so
+			// writing the figure alone states the balance of an account in no
+			// currency at all, and in an account holding two of them that
+			// reads as the wrong one.
+			outBalanceString += " = "
+			if accChange.Currency != "" {
+				outBalanceString += accChange.Currency + " "
+			}
+			outBalanceString += accChange.BalanceAssert.StringFixedBank(2)
 		}
 		// The posting's own mark sits in front of its name and takes up the
 		// same column budget, or a marked posting's amount lands two columns

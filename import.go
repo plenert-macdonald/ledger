@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -24,9 +25,29 @@ var (
 	ErrNoMatchingAccount = errors.New("Unable to find matching account.")
 )
 
+// StatementFormat names a statement file format. The empty value means the
+// format is taken from the file's extension.
+type StatementFormat string
+
+// The formats Import understands. A file whose extension matches none of them
+// is read as CSV, which is what most banks offer.
+const (
+	FormatByExtension StatementFormat = ""
+	FormatCSV         StatementFormat = "csv"
+	FormatQFX         StatementFormat = "qfx"
+	FormatOFX         StatementFormat = "ofx"
+	FormatQIF         StatementFormat = "qif"
+	FormatIIF         StatementFormat = "iif"
+	FormatCAMT        StatementFormat = "camt"
+)
+
 type Importer struct {
 	// Public members
-	ImportFilename         string
+	ImportFilename string
+	// Format reads the statement as this format whatever it is called. Left
+	// empty, the extension decides, which is a guess the caller may know
+	// better than.
+	Format                 StatementFormat
 	TrainingLedgerFilePath string
 	DecScale               decimal.Decimal
 	AccountSubstring       string
@@ -81,24 +102,47 @@ func (imp *Importer) Import() ([]*Transaction, error) {
 		imp.MatchingAccount = imp.AccountSubstring
 	}
 
-	lower := strings.ToLower(imp.ImportFilename)
-	switch {
-	case strings.HasSuffix(lower, ".xml"):
+	switch imp.format() {
+	case FormatCAMT:
 		err = imp.importCamt()
-	case strings.HasSuffix(lower, ".qfx") || strings.HasSuffix(lower, ".ofx"):
+	case FormatQFX, FormatOFX:
 		err = imp.importQFX()
-	case strings.HasSuffix(lower, ".qif"):
+	case FormatQIF:
 		err = imp.importQIF()
-	case strings.HasSuffix(lower, ".iif"):
+	case FormatIIF:
 		err = imp.importIIF()
-	default:
+	case FormatCSV, FormatByExtension:
 		err = imp.importCSV()
+	default:
+		return nil, fmt.Errorf("importing %s: unknown format %q", imp.ImportFilename, imp.Format)
 	}
 	if err != nil {
 		return nil, err
 	}
 
 	return imp.ledger, nil
+}
+
+// format is the format to read, which is Format when the caller set one and
+// the extension's best guess otherwise.
+func (imp *Importer) format() StatementFormat {
+	if imp.Format != FormatByExtension {
+		return imp.Format
+	}
+	switch strings.ToLower(filepath.Ext(imp.ImportFilename)) {
+	case ".xml":
+		return FormatCAMT
+	case ".qfx":
+		return FormatQFX
+	case ".ofx":
+		return FormatOFX
+	case ".qif":
+		return FormatQIF
+	case ".iif":
+		return FormatIIF
+	default:
+		return FormatCSV
+	}
 }
 
 func (imp *Importer) recordTransaction(trans *Transaction) {
