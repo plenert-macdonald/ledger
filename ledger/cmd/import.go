@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"errors"
+	"log"
 
 	"github.com/howeyc/ledger"
 	"github.com/shopspring/decimal"
@@ -40,7 +41,11 @@ var importCmd = &cobra.Command{
 			NegateAmount:           negateAmount,
 		}
 
-		PrintLedger(imp.Import(), []string{}, 80)
+		transactions, err := imp.Import()
+		if err != nil {
+			log.Fatalln(err)
+		}
+		PrintLedger(transactions, []string{}, 80)
 	},
 }
 

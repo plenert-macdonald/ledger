@@ -591,10 +591,11 @@ account Assets
 						Balance:  decimal.NewFromFloat(-2000.0),
 					},
 					{
-						Name:      "Assets:Wise:EUR",
-						Currency:  "EUR",
-						Balance:   decimal.NewFromFloat(1000.0),
-						Converted: p(decimal.NewFromFloat(-2000.0)),
+						Name:              "Assets:Wise:EUR",
+						Currency:          "EUR",
+						Balance:           decimal.NewFromFloat(1000.0),
+						Converted:         p(decimal.NewFromFloat(2000.0)),
+						ConvertedCurrency: "CZK",
 					},
 				},
 			},
@@ -642,10 +643,11 @@ account Assets
 						Balance:  decimal.NewFromFloat(-1000.0),
 					},
 					{
-						Name:      "assets:wise",
-						Currency:  "USD",
-						Balance:   decimal.NewFromFloat(2060.0),
-						Converted: p(decimal.NewFromFloat(-1000)),
+						Name:              "assets:wise",
+						Currency:          "USD",
+						Balance:           decimal.NewFromFloat(2060.0),
+						Converted:         p(decimal.NewFromFloat(1000)),
+						ConvertedCurrency: "EUR",
 					},
 				},
 			},
@@ -703,8 +705,111 @@ account Assets
 	equity:opening/closing balances       EUR -600.00
     equity:opening/closing balances       USD -400.00
 `,
+		[]*Transaction{
+			{
+				Payee:    "opening balances",
+				Date:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+				Comments: []string{"; test comment"},
+				AccountChanges: []Account{
+					{
+						Name:          "assets:capital_one",
+						Currency:      "USD",
+						Balance:       decimal.NewFromFloat(400.0),
+						BalanceAssert: p(decimal.NewFromFloat(400.0)),
+					},
+					{
+						Name:          "assets:ibkr",
+						Currency:      "EUR",
+						Balance:       decimal.NewFromFloat(600.0),
+						BalanceAssert: p(decimal.NewFromFloat(500.0)),
+					},
+					{
+						Name:     "equity:opening/closing balances",
+						Currency: "EUR",
+						Balance:  decimal.NewFromFloat(-600.0),
+					},
+					{
+						Name:     "equity:opening/closing balances",
+						Currency: "USD",
+						Balance:  decimal.NewFromFloat(-400.0),
+					},
+				},
+			},
+		},
 		nil,
-		ErrBalanceAssertionFailed,
+	},
+	{
+		"multi-currency card transaction with @@ conversions",
+		`;CARD-377
+2026/05/09 Card transaction of 1,042.80 EUR issued
+    assets:wise                                                       USD -32.61 @@ EUR 27.59
+    assets:wise                                                 EUR -7.39
+    assets:wise                                                    CZK -24612.18 @@ EUR 1007.82
+    expenses:supplies                                                EUR 1042.80
+`,
+		[]*Transaction{
+			{
+				Payee:    "Card transaction of 1,042.80 EUR issued",
+				Date:     time.Date(2026, 5, 9, 0, 0, 0, 0, time.UTC),
+				Comments: []string{";CARD-377"},
+				AccountChanges: []Account{
+					{
+						Name:              "assets:wise",
+						Currency:          "USD",
+						Balance:           decimal.NewFromFloat(-32.61),
+						Converted:         p(decimal.NewFromFloat(27.59)),
+						ConvertedCurrency: "EUR",
+					},
+					{
+						Name:     "assets:wise",
+						Currency: "EUR",
+						Balance:  decimal.NewFromFloat(-7.39),
+					},
+					{
+						Name:              "assets:wise",
+						Currency:          "CZK",
+						Balance:           decimal.NewFromFloat(-24612.18),
+						Converted:         p(decimal.NewFromFloat(1007.82)),
+						ConvertedCurrency: "EUR",
+					},
+					{
+						Name:     "expenses:supplies",
+						Currency: "EUR",
+						Balance:  decimal.NewFromFloat(1042.80),
+					},
+				},
+			},
+		},
+		nil,
+	},
+	{
+		"transfer fee with balance assertion no currency",
+		`;FEE-TRANSFER-2
+2026/05/15 Wise Charges for: TRANSFER-21
+    assets:wise                                           CZK -95.30 = 155.24
+    expenses:bank                                                      CZK 95.30
+`,
+		[]*Transaction{
+			{
+				Payee:    "Wise Charges for: TRANSFER-21",
+				Date:     time.Date(2026, 5, 15, 0, 0, 0, 0, time.UTC),
+				Comments: []string{";FEE-TRANSFER-2"},
+				AccountChanges: []Account{
+					{
+						Name:          "assets:wise",
+						Currency:      "CZK",
+						Balance:       decimal.NewFromFloat(-95.30),
+						BalanceAssert: p(decimal.NewFromFloat(155.24)),
+					},
+					{
+						Name:     "expenses:bank",
+						Currency: "CZK",
+						Balance:  decimal.NewFromFloat(95.30),
+					},
+				},
+			},
+		},
+		nil,
 	},
 }
 
@@ -725,6 +830,68 @@ func TestParseLedger(t *testing.T) {
 			if string(exp) != string(got) {
 				t.Errorf("Error(%s): expected \n`%s`, \ngot \n`%s`", tc.name, exp, got)
 			}
+		})
+	}
+}
+
+func TestCheckBalanceAssertions(t *testing.T) {
+	tests := []struct {
+		name    string
+		data    string
+		wantErr bool
+	}{
+		{
+			name: "matching assertions pass",
+			data: `; test comment
+2025-01-01 opening balances
+    assets:capital_one                    USD 400.00 = USD 400.00
+    assets:ibkr                           EUR 600.00 = EUR 600.00
+    equity:opening/closing balances       EUR -600.00
+    equity:opening/closing balances       USD -400.00
+`,
+		},
+		{
+			name: "wrong assertion fails",
+			data: `; test comment
+2025-01-01 opening balances
+    assets:capital_one                    USD 400.00 = USD 400.00
+    assets:ibkr                           EUR 600.00 = EUR 500.00
+    equity:opening/closing balances       EUR -600.00
+    equity:opening/closing balances       USD -400.00
+`,
+			wantErr: true,
+		},
+		{
+			name: "no assertions always passes",
+			data: `1970/01/01 Payee
+    Expense  100.00
+    Assets  -100.00
+`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			txs, err := ParseLedger("", bytes.NewBufferString(tt.data))
+			if err != nil {
+				t.Fatalf("ParseLedger() error = %v", err)
+			}
+			err = CheckBalanceAssertions(txs)
+			if tt.wantErr {
+				if !errors.Is(err, ErrBalanceAssertionFailed) {
+					t.Errorf("CheckBalanceAssertions() error = %v, want ErrBalanceAssertionFailed", err)
+				}
+			} else if err != nil {
+				t.Errorf("CheckBalanceAssertions() unexpected error = %v", err)
+			}
+
+			// With SkipBalanceAssertions set, even a failing assertion is a no-op.
+			t.Run("skipped", func(t *testing.T) {
+				defer func(prev bool) { SkipBalanceAssertions = prev }(SkipBalanceAssertions)
+				SkipBalanceAssertions = true
+				if err := CheckBalanceAssertions(txs); err != nil {
+					t.Errorf("CheckBalanceAssertions() with SkipBalanceAssertions = %v, want nil", err)
+				}
+			})
 		})
 	}
 }
@@ -761,6 +928,42 @@ func TestEncoderLedger(t *testing.T) {
 				t.Errorf("round-trip mismatch:\nencoded:\n%s\nexpected:\n%s\ngot:\n%s", buf.String(), exp, got)
 			}
 		})
+	}
+}
+
+// TestEncoderLongPostingRoundTrip guards against the encoder collapsing the
+// account/amount separator to a single space when a posting's name plus amount
+// is wider than the column budget. The parser requires at least two spaces (or
+// a tab) before an amount, so a single-space separator makes the amount
+// unparseable: parsePosting fails, the amount is silently dropped, and the
+// posting becomes "empty" — surfacing later as a confusing "more than one
+// account empty" balance error rather than a parse error.
+func TestEncoderLongPostingRoundTrip(t *testing.T) {
+	// A long account name combined with an @@ conversion amount exceeds the
+	// 80-column budget, forcing the separator down to one space.
+	data := `2026/05/09 Card transaction
+    assets:wise:czech:operating:long:account:name:here                CZK -24612.18 @@ EUR 1007.82
+    expenses:supplies                                                 EUR 1007.82
+`
+	transactions, err := ParseLedger("", bytes.NewBufferString(data))
+	if err != nil {
+		t.Fatalf("initial parse failed: %v", err)
+	}
+
+	var buf strings.Builder
+	if err := NewEncoder(&buf, 80, strings.Repeat(" ", 80)).Encode(transactions); err != nil {
+		t.Fatalf("encode failed: %v", err)
+	}
+
+	reparsed, err := ParseLedger("", strings.NewReader(buf.String()))
+	if err != nil {
+		t.Fatalf("re-parse of encoded output failed: %v\nencoded:\n%s", err, buf.String())
+	}
+
+	exp, _ := json.Marshal(transactions)
+	got, _ := json.Marshal(reparsed)
+	if string(exp) != string(got) {
+		t.Errorf("round-trip mismatch:\nencoded:\n%s\nexpected:\n%s\ngot:\n%s", buf.String(), exp, got)
 	}
 }
 
@@ -873,6 +1076,12 @@ func TestAccount_parsePosting(t *testing.T) {
 			Account{Name: "Expense/test", Currency: "$", Balance: decimal.NewFromFloat(100.0), ConversionFactor: p(decimal.NewFromFloat(2.0))},
 			false,
 		},
+		{
+			"conversion rate with currency",
+			"Assets:Wise:CZK   CZK -298732.17 @ USD 0.04781",
+			Account{Name: "Assets:Wise:CZK", Currency: "CZK", Balance: decimal.NewFromFloat(-298732.17), ConversionFactor: p(decimal.RequireFromString("0.04781")), ConversionFactorCurrency: "USD"},
+			false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -891,6 +1100,97 @@ func TestAccount_parsePosting(t *testing.T) {
 			}
 			if tt.wantErr {
 				t.Fatal("parsePosting() succeeded unexpectedly")
+			}
+		})
+	}
+}
+
+func TestParseAccounts(t *testing.T) {
+	cases := []struct {
+		name  string
+		data  string
+		want  []AccountDecl
+		txs   int
+		isErr bool
+	}{
+		{
+			name: "a directive with no metadata",
+			data: "account assets:bank\n",
+			want: []AccountDecl{{Name: "assets:bank"}},
+		},
+		{
+			name: "indented comments belong to the directive above them",
+			data: "account revenue:sales:eu\n    ; pvn:role=sales-reverse-charge\n    ; 1120s:line=1a\n",
+			want: []AccountDecl{{
+				Name:     "revenue:sales:eu",
+				Comments: []string{"; pvn:role=sales-reverse-charge", "; 1120s:line=1a"},
+			}},
+		},
+		{
+			name: "consecutive directives are all kept, with their own metadata",
+			data: "account assets:bank\n    ; kind=asset\naccount revenue:sales\n    ; 1120s:line=1a\naccount expenses:rent\n",
+			want: []AccountDecl{
+				{Name: "assets:bank", Comments: []string{"; kind=asset"}},
+				{Name: "revenue:sales", Comments: []string{"; 1120s:line=1a"}},
+				{Name: "expenses:rent"},
+			},
+		},
+		{
+			name: "a blank line ends a directive",
+			data: "account assets:bank\n    ; kind=asset\n\naccount revenue:sales\n",
+			want: []AccountDecl{
+				{Name: "assets:bank", Comments: []string{"; kind=asset"}},
+				{Name: "revenue:sales"},
+			},
+		},
+		{
+			name: "an account name may contain spaces",
+			data: "account assets:Wise CZK\n    ; currency=CZK\n",
+			want: []AccountDecl{{Name: "assets:Wise CZK", Comments: []string{"; currency=CZK"}}},
+		},
+		{
+			name: "a transaction after a directive block still parses",
+			data: "account revenue:sales\n    ; 1120s:line=1a\n2025/06/01 customer\n    assets:bank    100\n    revenue:sales   -100\n",
+			want: []AccountDecl{{Name: "revenue:sales", Comments: []string{"; 1120s:line=1a"}}},
+			txs:  1,
+		},
+		{
+			name: "a ledger with no directives has no declarations",
+			data: "2025/06/01 customer\n    assets:bank    100\n    revenue:sales   -100\n",
+			want: []AccountDecl{},
+			txs:  1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseAccounts(tc.name, strings.NewReader(tc.data))
+			if (err != nil) != tc.isErr {
+				t.Fatalf("ParseAccounts() error = %v, wantErr %v", err, tc.isErr)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %d declarations, want %d: %+v", len(got), len(tc.want), got)
+			}
+			for i, w := range tc.want {
+				if got[i].Name != w.Name {
+					t.Errorf("declaration %d name = %q, want %q", i, got[i].Name, w.Name)
+				}
+				if len(got[i].Comments) != len(w.Comments) {
+					t.Fatalf("declaration %d has comments %q, want %q", i, got[i].Comments, w.Comments)
+				}
+				for j, c := range w.Comments {
+					if got[i].Comments[j] != c {
+						t.Errorf("declaration %d comment %d = %q, want %q", i, j, got[i].Comments[j], c)
+					}
+				}
+			}
+
+			txs, err := ParseLedger(tc.name, strings.NewReader(tc.data))
+			if err != nil {
+				t.Fatalf("ParseLedger() error = %v", err)
+			}
+			if len(txs) != tc.txs {
+				t.Errorf("got %d transactions, want %d", len(txs), tc.txs)
 			}
 		})
 	}
