@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -99,3 +100,109 @@ func TestConversionEncodingSign(t *testing.T) {
 		})
 	}
 }
+
+// TestBalancingIsPerCurrency covers a transaction that moves money between
+// two currencies.
+//
+// Balancing added every posting into one total regardless of currency, so a
+// hundred dollars against a hundred euros came to nothing and passed for
+// balanced, while a hundred dollars against ninety euros did not and had a
+// rate worked out for it. The same two postings were read two ways depending
+// on the figures.
+func TestBalancingIsPerCurrency(t *testing.T) {
+	tests := []struct {
+		name     string
+		postings []Account
+		wantErr  error
+		// wantCost is the cost the posting at wantCostOn should end up with.
+		wantCost   string
+		wantCostOn int
+	}{
+		{
+			name: "two currencies, no price, different figures",
+			postings: []Account{
+				{Name: "assets:eur", Currency: "EUR", Balance: decimal.RequireFromString("92")},
+				{Name: "assets:usd", Currency: "USD", Balance: decimal.RequireFromString("-100")},
+			},
+			wantCost:   "92",
+			wantCostOn: 1,
+		},
+		{
+			name: "two currencies, no price, the same figure",
+			postings: []Account{
+				{Name: "assets:eur", Currency: "EUR", Balance: decimal.RequireFromString("-100")},
+				{Name: "assets:usd", Currency: "USD", Balance: decimal.RequireFromString("100")},
+			},
+			wantCost:   "100",
+			wantCostOn: 1,
+		},
+		{
+			name: "a written price that covers the other side",
+			postings: []Account{
+				{
+					Name: "assets:eur", Currency: "EUR", Balance: decimal.RequireFromString("92"),
+					Converted: ptr(decimal.RequireFromString("100")), ConvertedCurrency: "USD",
+				},
+				{Name: "assets:usd", Currency: "USD", Balance: decimal.RequireFromString("-100")},
+			},
+			wantCost:   "100",
+			wantCostOn: 0,
+		},
+		{
+			name: "a written price that does not cover the other side",
+			postings: []Account{
+				{
+					Name: "assets:eur", Currency: "EUR", Balance: decimal.RequireFromString("92"),
+					Converted: ptr(decimal.RequireFromString("100")), ConvertedCurrency: "USD",
+				},
+				{Name: "assets:usd", Currency: "USD", Balance: decimal.RequireFromString("-90")},
+			},
+			wantErr: ErrNoEmptyAccountForExtraBalance,
+		},
+		{
+			name: "one currency that does not add up",
+			postings: []Account{
+				{Name: "expenses:food", Currency: "USD", Balance: decimal.RequireFromString("92")},
+				{Name: "assets:usd", Currency: "USD", Balance: decimal.RequireFromString("-100")},
+			},
+			wantErr: ErrNoEmptyAccountForExtraBalance,
+		},
+		{
+			name: "an elided posting still takes the remainder",
+			postings: []Account{
+				{Name: "expenses:food", Currency: "USD", Balance: decimal.RequireFromString("12.50")},
+				{Name: "assets:usd", Currency: "USD"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			trans := &Transaction{Payee: "Test", AccountChanges: tc.postings}
+			err := trans.IsBalanced()
+
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("IsBalanced() = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("IsBalanced: %v", err)
+			}
+			if tc.wantCost == "" {
+				return
+			}
+
+			got := trans.AccountChanges[tc.wantCostOn].Converted
+			if got == nil {
+				t.Fatalf("posting %d has no cost, want %s", tc.wantCostOn, tc.wantCost)
+			}
+			if got.String() != tc.wantCost {
+				t.Errorf("posting %d cost %s, want %s", tc.wantCostOn, got, tc.wantCost)
+			}
+		})
+	}
+}
+
+func ptr(d decimal.Decimal) *decimal.Decimal { return &d }

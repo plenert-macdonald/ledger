@@ -1,6 +1,8 @@
 package ledger
 
 import (
+	"sort"
+
 	"errors"
 
 	"github.com/shopspring/decimal"
@@ -10,7 +12,7 @@ var (
 	ErrNeedAtLeastTwoPostings        = errors.New("need at least two postings")
 	ErrNoEmptyAccountForExtraBalance = errors.New("unable to balance transaction: no empty account to place extra balance")
 	ErrMoreThanOneEmptyAccountInTx   = errors.New("unable to balance transaction: more than one account empty")
-	ErrBalanceAssertionFailed         = errors.New("balance assertion failed")
+	ErrBalanceAssertionFailed        = errors.New("balance assertion failed")
 )
 
 // convertedCost returns the cost of a posting that carries an @@ total price,
@@ -34,172 +36,129 @@ func (t *Transaction) IsBalanced() error {
 		return err
 	}
 
-	transBal := decimal.Zero
+	// Per currency, and at cost: a posting bought with another currency
+	// counts in the currency it was paid in. Adding every posting into one
+	// total regardless of currency makes a hundred dollars cancel a hundred
+	// euros, which is how a transaction between two currencies came to be
+	// read one way or another depending on its figures.
+	totals := make(map[string]decimal.Decimal, 2)
 	var numEmpty int
 	var emptyAccIndex int
 
-	for i, acc := range t.AccountChanges {
-		if acc.Balance.IsZero() {
-			numEmpty++
-			emptyAccIndex = i
-		}
-
-		switch {
-		case acc.Converted != nil:
-			transBal = transBal.Add(convertedCost(&acc))
-		case acc.ConversionFactor != nil:
-			transBal = transBal.Add(acc.Balance.Mul(*acc.ConversionFactor))
-		default:
-			transBal = transBal.Add(acc.Balance)
-		}
-	}
-
-	if !transBal.IsZero() {
-		switch numEmpty {
-		case 0:
-			return ErrNoEmptyAccountForExtraBalance
-		case 1:
-			// If there is a single empty account, then it is obvious where to
-			// place the remaining balance.
-			t.AccountChanges[emptyAccIndex].Balance = transBal.Neg()
-		default:
-			return ErrMoreThanOneEmptyAccountInTx
-		}
-	}
-
-	return nil
-}
-
-func (t *Transaction) inferConversionFactorForTwoCurrencyTx() error {
-	type currencyGroup struct {
-		indices []int
-	}
-
-	currencyMap := make(map[string]*currencyGroup)
-
-	getCurrencyKey := func(a *Account) string {
-		if a.Converted != nil {
-			// TODO: explicit currency for conversion?
-			return a.Currency
-		}
-		return a.Currency
-	}
-
 	for i := range t.AccountChanges {
 		acc := &t.AccountChanges[i]
-		key := getCurrencyKey(acc)
-		if key == "" {
-			return nil
+		if acc.Balance.IsZero() && acc.Converted == nil && acc.ConversionFactor == nil {
+			numEmpty++
+			emptyAccIndex = i
+			continue
 		}
-		group, ok := currencyMap[key]
-		if !ok {
-			group = &currencyGroup{}
-			currencyMap[key] = group
-		}
-		group.indices = append(group.indices, i)
+		currency, amount := costOf(acc)
+		totals[currency] = totals[currency].Add(amount)
 	}
 
-	if len(currencyMap) != 2 {
+	mergeUnnamedPrice(totals)
+
+	var left []string
+	for currency, total := range totals {
+		if !total.IsZero() {
+			left = append(left, currency)
+		}
+	}
+	if len(left) == 0 {
 		return nil
-	}
-
-	var (
-		curKeys [2]string
-		groups  [2]*currencyGroup
-	)
-
-	// Collect keys to deterministically choose base/other currency
-	i := 0
-	for k, g := range currencyMap {
-		if i >= 2 {
-			break
-		}
-		curKeys[i] = k
-		groups[i] = g
-		i++
-	}
-
-	// Assign base currency as the one with the lower sort order
-	if curKeys[1] < curKeys[0] {
-		curKeys[0], curKeys[1] = curKeys[1], curKeys[0]
-		groups[0], groups[1] = groups[1], groups[0]
-	}
-
-	var baseCurIdx, otherCurIdx int
-	hasConv0 := false
-	for _, idx := range groups[0].indices {
-		if t.AccountChanges[idx].ConversionFactor != nil {
-			hasConv0 = true
-			break
-		}
-	}
-	hasConv1 := false
-	for _, idx := range groups[1].indices {
-		if t.AccountChanges[idx].ConversionFactor != nil {
-			hasConv1 = true
-			break
-		}
 	}
 
 	switch {
-	case hasConv0 && hasConv1:
+	case numEmpty > 1:
+		return ErrMoreThanOneEmptyAccountInTx
+	case numEmpty == 1 && len(left) == 1:
+		// One posting without an amount and one currency unaccounted for:
+		// it is obvious where the remainder goes.
+		t.AccountChanges[emptyAccIndex].Balance = totals[left[0]].Neg()
+		t.AccountChanges[emptyAccIndex].Currency = left[0]
 		return nil
-	case hasConv0:
-		baseCurIdx, otherCurIdx = 1, 0
-	case hasConv1:
-		baseCurIdx, otherCurIdx = 0, 1
 	default:
-		baseCurIdx, otherCurIdx = 0, 1
+		return ErrNoEmptyAccountForExtraBalance
 	}
+}
 
-	sumForGroup := func(g *currencyGroup) (decimal.Decimal, error) {
-		total := decimal.Zero
-		for _, idx := range g.indices {
-			acc := &t.AccountChanges[idx]
-			if acc.Converted != nil {
-				total = total.Add(convertedCost(acc))
-			} else if acc.ConversionFactor != nil {
-				total = total.Add(acc.Balance.Mul(*acc.ConversionFactor))
-			} else {
-				total = total.Add(acc.Balance)
-			}
+// mergeUnnamedPrice folds a price written without a commodity into the only
+// other one in the transaction.
+//
+// "@ 0.5" says what a unit is worth but not in what, and there is only one
+// other thing it can be in. Left on its own it would read as a currency with
+// no name, and the transaction would never balance.
+func mergeUnnamedPrice(totals map[string]decimal.Decimal) {
+	unnamed, ok := totals[""]
+	if !ok || len(totals) != 2 {
+		return
+	}
+	for currency := range totals {
+		if currency != "" {
+			totals[currency] = totals[currency].Add(unnamed)
+			delete(totals, "")
+			return
 		}
-		return total, nil
 	}
+}
 
-	sumBase, _ := sumForGroup(groups[baseCurIdx])
-	sumOtherRaw := decimal.Zero
-	for _, idx := range groups[otherCurIdx].indices {
-		acc := &t.AccountChanges[idx]
+// costOf is what a posting contributes to balancing: the currency it was
+// paid in and how much, which is its own amount unless it carries a price.
+func costOf(a *Account) (string, decimal.Decimal) {
+	switch {
+	case a.Converted != nil:
+		return a.ConvertedCurrency, convertedCost(a)
+	case a.ConversionFactor != nil:
+		return a.ConversionFactorCurrency, a.Balance.Mul(*a.ConversionFactor)
+	default:
+		return a.Currency, a.Balance
+	}
+}
+
+// inferConversionFactorForTwoCurrencyTx works out what a transaction between
+// two currencies converted at, when it does not say.
+//
+// It only does so when nothing says: a written `@` or `@@` is the statement
+// of record, and filling in a second price from whatever is left over would
+// make any stated price come out right, however wrong it was.
+func (t *Transaction) inferConversionFactorForTwoCurrencyTx() error {
+	totals := make(map[string]decimal.Decimal, 2)
+	for i := range t.AccountChanges {
+		acc := &t.AccountChanges[i]
 		if acc.Converted != nil || acc.ConversionFactor != nil {
-			switch {
-			case acc.Converted != nil:
-				sumOtherRaw = sumOtherRaw.Add(convertedCost(acc))
-			case acc.ConversionFactor != nil:
-				sumOtherRaw = sumOtherRaw.Add(acc.Balance.Mul(*acc.ConversionFactor))
-			}
-		} else {
-			sumOtherRaw = sumOtherRaw.Add(acc.Balance)
+			return nil
 		}
+		if acc.Currency == "" || acc.Balance.IsZero() {
+			return nil
+		}
+		totals[acc.Currency] = totals[acc.Currency].Add(acc.Balance)
 	}
-
-	if sumBase.IsZero() || sumOtherRaw.IsZero() {
-		return nil
-	}
-	if sumBase.Add(sumOtherRaw).IsZero() {
+	if len(totals) != 2 {
 		return nil
 	}
 
-	for _, idx := range groups[otherCurIdx].indices {
-		acc := &t.AccountChanges[idx]
-		if acc.ConversionFactor == nil && acc.Converted == nil {
-			// Store the total price as a positive magnitude in the base
-			// currency; convertedCost reapplies the posting's sign.
-			conv := acc.Balance.Mul(sumBase).Div(sumOtherRaw).Abs()
-			acc.Converted = &conv
-			acc.ConvertedCurrency = curKeys[baseCurIdx]
-		}
+	// The base currency is the lower of the two by name, so that two reads of
+	// the same journal agree on which side carries the price.
+	currencies := make([]string, 0, 2)
+	for currency := range totals {
+		currencies = append(currencies, currency)
 	}
+	sort.Strings(currencies)
+	base, other := currencies[0], currencies[1]
 
+	if totals[base].IsZero() || totals[other].IsZero() {
+		return nil
+	}
+	for i := range t.AccountChanges {
+		acc := &t.AccountChanges[i]
+		if acc.Currency != other {
+			continue
+		}
+		// The total price is stored as a positive magnitude in the base
+		// currency; convertedCost reapplies the posting's sign.
+		conv := acc.Balance.Mul(totals[base]).Div(totals[other]).Abs()
+		acc.Converted = &conv
+		acc.ConvertedCurrency = base
+	}
 	return nil
 }
