@@ -181,7 +181,12 @@ func PrintLedger(generalLedger []*ledger.Transaction, filterArr []string, column
 	buf.Flush()
 }
 
-// PrintRegister prints each transaction that matches the given filters.
+// PrintRegister prints each posting that matches the given filters, with the
+// running total beside it.
+//
+// The arithmetic is ledger.Register's; this only lays it out. A register of a
+// book in more than one currency prints the other currencies' totals on lines
+// of their own beneath the posting, because they are not added together.
 func PrintRegister(out io.Writer, generalLedger []*ledger.Transaction, filterArr []string, columns int) {
 	// Calculate widths for variable-length part of output
 	// 3 10-width columns (date, account-change, running-total)
@@ -199,120 +204,56 @@ func PrintRegister(out io.Writer, generalLedger []*ledger.Transaction, filterArr
 	colorAccount := fastcolor.FgBlue
 	colorReset := fastcolor.Reset
 
-	buf := bufio.NewWriter(out)
-	// runningBalance keeps the total per currency
-	runningBalance := make(map[string]decimal.Decimal)
+	amountColor := func(d decimal.Decimal) fastcolor.Color {
+		if d.Sign() < 0 {
+			return colorNeg
+		}
+		return colorReset
+	}
 
-	for _, trans := range generalLedger {
-		for _, accChange := range trans.AccountChanges {
-			inFilter := len(filterArr) == 0
-			for _, filter := range filterArr {
-				if strings.Contains(accChange.Name, filter) {
-					inFilter = true
-				}
-			}
-			if !inFilter {
+	buf := bufio.NewWriter(out)
+	for _, entry := range ledger.Register(generalLedger, ledger.RegisterOptions{Accounts: filterArr}) {
+		buf.WriteString(entry.Date.Format(transactionDateFormat))
+		buf.WriteString(" ")
+		colorPayee.WriteStringFixed(buf, entry.Payee, col1width, false)
+		buf.WriteString(" ")
+		colorAccount.WriteStringFixed(buf, entry.Account, col2width, false)
+		buf.WriteString(" ")
+		amountColor(entry.Amount).WriteStringFixed(buf, withCurrency(entry.Currency, entry.Amount), 10, true)
+		buf.WriteString(" ")
+		amountColor(entry.Running).WriteStringFixed(buf, withCurrency(entry.Currency, entry.Running), 10, true)
+		buf.WriteString(newLine)
+
+		// The totals of every other currency the register has seen, each on
+		// a line of its own: they are not this posting's and cannot be added
+		// to it.
+		for _, currency := range entry.Totals.Currencies() {
+			total := entry.Totals.In(currency)
+			if currency == entry.Currency || total.IsZero() {
 				continue
 			}
-
-			// Update running totals per currency
-			cur := accChange.Currency
-			if cur == "" {
-				cur = "_" // treat empty currency as its own bucket
-			}
-			runningBalance[cur] = runningBalance[cur].Add(accChange.Balance)
-
-			// Current posting amount string
-			outBalanceString := accChange.Balance.StringFixedBank(2)
-			if accChange.Currency != "" {
-				outBalanceString = accChange.Currency + " " + outBalanceString
-			}
-
-			// Build primary running total string (first currency: the one for this posting)
-			type curTotal struct {
-				currency string
-				amount   decimal.Decimal
-			}
-			totals := make([]curTotal, 0, len(runningBalance))
-			for k, v := range runningBalance {
-				totals = append(totals, curTotal{currency: k, amount: v})
-			}
-			// Sort for deterministic output: primary currency first, then by name
-			slices.SortFunc(totals, func(a, b curTotal) int {
-				// primary currency first
-				if a.currency == cur && b.currency != cur {
-					return -1
-				}
-				if b.currency == cur && a.currency != cur {
-					return 1
-				}
-				// "_" (no currency) should sort last
-				if a.currency == "_" && b.currency != "_" {
-					return 1
-				}
-				if b.currency == "_" && a.currency != "_" {
-					return -1
-				}
-				return strings.Compare(a.currency, b.currency)
-			})
-
-			formatTotal := func(ct curTotal) string {
-				amtStr := ct.amount.StringFixedBank(2)
-				if ct.currency == "_" {
-					return amtStr
-				}
-				return ct.currency + " " + amtStr
-			}
-
-			primaryTotal := formatTotal(totals[0])
-
-			// Colors
-			balamtColor := colorReset
-			if accChange.Balance.Sign() < 0 {
-				balamtColor = colorNeg
-			}
-			runamtColor := colorReset
-			if totals[0].amount.Sign() < 0 {
-				runamtColor = colorNeg
-			}
-
-			// First line with primary total
-			buf.WriteString(trans.Date.Format(transactionDateFormat))
+			buf.WriteString(strings.Repeat(" ", 10))
 			buf.WriteString(" ")
-			colorPayee.WriteStringFixed(buf, trans.Payee, col1width, false)
+			colorPayee.WriteStringFixed(buf, "", col1width, false)
 			buf.WriteString(" ")
-			colorAccount.WriteStringFixed(buf, accChange.Name, col2width, false)
+			colorAccount.WriteStringFixed(buf, "", col2width, false)
 			buf.WriteString(" ")
-			balamtColor.WriteStringFixed(buf, outBalanceString, 10, true)
+			colorReset.WriteStringFixed(buf, "", 10, true)
 			buf.WriteString(" ")
-			runamtColor.WriteStringFixed(buf, primaryTotal, 10, true)
+			amountColor(total).WriteStringFixed(buf, withCurrency(currency, total), 10, true)
 			buf.WriteString(newLine)
-
-			// Additional lines for other currencies in running total
-			if len(totals) > 1 {
-				for _, ct := range totals[1:] {
-					otherTotal := formatTotal(ct)
-					otherColor := colorReset
-					if ct.amount.Sign() < 0 {
-						otherColor = colorNeg
-					}
-
-					// Empty date/payee/account/amount columns, only total column
-					buf.WriteString(strings.Repeat(" ", 10)) // date
-					buf.WriteString(" ")
-					colorPayee.WriteStringFixed(buf, "", col1width, false)
-					buf.WriteString(" ")
-					colorAccount.WriteStringFixed(buf, "", col2width, false)
-					buf.WriteString(" ")
-					balamtColor.WriteStringFixed(buf, "", 10, true)
-					buf.WriteString(" ")
-					otherColor.WriteStringFixed(buf, otherTotal, 10, true)
-					buf.WriteString(newLine)
-				}
-			}
 		}
 	}
 	buf.Flush()
+}
+
+// withCurrency writes an amount as the journal would, with its currency in
+// front of it where it has one.
+func withCurrency(currency string, amount decimal.Decimal) string {
+	if currency == "" {
+		return amount.StringFixedBank(2)
+	}
+	return currency + " " + amount.StringFixedBank(2)
 }
 
 // PrintCSV prints each transaction that matches the given filters in CSV format
